@@ -266,6 +266,7 @@
 - ✅ 정상 url + 메타 → create_submit_content + chat_postMessage + 콤보/랭킹 분기
 - ⚠️ url 형식 오류 → ack errors + raise
 - ⚠️ get_title ClientException → ack errors + raise
+- ✅ 403·404 → 확인 화면 push → `submit_confirmed_view` 로 최종 제출 (worklog 026)
 
 ### 6-3. `pass_command`, `pass_view`
 

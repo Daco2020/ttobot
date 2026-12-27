@@ -1,11 +1,8 @@
 """SlackService.get_title 단위 테스트.
 
-기획: Medium 처럼 Cloudflare 봇 차단(403)을 거는 사이트는 서버가 글을 읽을 수 없다.
-사람이 브라우저로 열면 정상인 글이므로 URL 자체는 통과시키고, 제목만 직접 입력받는다.
-반면 진짜 403(권한 없음)과 404(없는 글)는 지금처럼 막는다.
-
-봇 차단 판별 근거: Cloudflare 챌린지 응답에만 `cf-mitigated` 헤더가 붙는다.
-(실측: Medium 403 -> cf-mitigated=challenge / httpbin 일반 403 -> 헤더 없음)
+기획: 서버가 글을 읽지 못하는 응답(403·404)은 에러로 끝내지 않는다. 해외 접속이나 봇을 막는
+사이트가 많아서, 사람이 열면 정상인 글도 서버에는 403·404 로 보인다. UnreadableUrlException 을
+올려서 제출자가 직접 글을 확인하는 화면으로 이어지게 한다. (worklog 026)
 
 가설 3종(성공/실패/엣지)으로 구성한다.
 """
@@ -18,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from app.exception import ClientException
+from app.exception import ClientException, UnreadableUrlException
 from app.slack.services.base import SlackService
 
 
@@ -79,26 +76,6 @@ async def test_normal_page_returns_title(service, mocker) -> None:
     assert title == "테스트 글"
 
 
-async def test_bot_blocked_with_manual_title_passes(service, mocker) -> None:
-    """✅ 봇 차단(403 + cf-mitigated) + 제목 직접 입력 → URL 을 통과시키고 그 제목을 쓴다.
-
-    이번 수정의 핵심. 기존에는 403 이라는 이유로 제출 자체가 막혔다.
-    """
-    _mock_response(
-        mocker,
-        status=403,
-        headers=CF_CHALLENGE_HEADERS,
-        body=CF_CHALLENGE_BODY,
-    )
-
-    title = await service.get_title(
-        _view("아내가 바이브 코딩을 시작했다 (3편)"),
-        "https://medium.com/@Jager-yoo/wife-vibe-coding-3",
-    )
-
-    assert title == "아내가 바이브 코딩을 시작했다 (3편)"
-
-
 async def test_manual_title_takes_precedence(service, mocker) -> None:
     """✅ 정상 응답이어도 직접 입력한 제목이 우선한다 (기존 동작 보존)."""
     _mock_response(
@@ -115,36 +92,51 @@ async def test_manual_title_takes_precedence(service, mocker) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_bot_blocked_without_manual_title_asks_for_input(service, mocker) -> None:
-    """⚠️ 봇 차단인데 제목 미입력 → 직접 입력하라고 안내한다."""
+@pytest.mark.parametrize("status", [403, 404])
+@pytest.mark.parametrize("manual_title", [None, "직접 쓴 제목"])
+async def test_unreadable_status_raises_unreadable(
+    service, mocker, status, manual_title
+) -> None:
+    """⚠️ 403·404 → 제목 입력 여부와 상관없이 제출자 확인이 필요하다고 알린다."""
+    _mock_response(mocker, status=status)
+
+    with pytest.raises(UnreadableUrlException) as e:
+        await service.get_title(_view(manual_title), "https://velog.io/@x/y")
+
+    assert e.value.status_code == status
+
+
+async def test_bot_challenge_raises_unreadable(service, mocker) -> None:
+    """⚠️ Cloudflare 챌린지 403(Medium)도 같은 확인 흐름을 탄다."""
     _mock_response(
         mocker, status=403, headers=CF_CHALLENGE_HEADERS, body=CF_CHALLENGE_BODY
     )
 
-    with pytest.raises(ClientException) as e:
-        await service.get_title(_view(), "https://medium.com/@x/y")
-
-    assert "직접 입력" in str(e.value)
+    with pytest.raises(UnreadableUrlException):
+        await service.get_title(_view("제목"), "https://medium.com/@x/y")
 
 
-async def test_genuine_403_is_still_blocked(service, mocker) -> None:
-    """⚠️ cf-mitigated 없는 진짜 403 → 제목을 입력했어도 막는다 (검증 정책 유지)."""
-    _mock_response(mocker, status=403, headers={"server": "gunicorn/19.9.0"}, body=b"")
-
-    with pytest.raises(ClientException) as e:
-        await service.get_title(_view("제목을 넣어도"), "https://example.com/forbidden")
-
-    assert "403" in str(e.value)
-
-
-async def test_404_is_blocked(service, mocker) -> None:
-    """⚠️ 404 → 비공개/없는 글로 막는다."""
-    _mock_response(mocker, status=404)
+@pytest.mark.parametrize("status", [400, 401, 410, 500, 503])
+async def test_other_errors_are_still_blocked(service, mocker, status) -> None:
+    """⚠️ 그 밖의 4xx·5xx 는 지금처럼 에러로 막는다."""
+    _mock_response(mocker, status=status)
 
     with pytest.raises(ClientException) as e:
-        await service.get_title(_view("제목"), "https://example.com/missing")
+        await service.get_title(_view("제목을 넣어도"), "https://example.com/x")
 
-    assert "404" in str(e.value)
+    assert not isinstance(e.value, UnreadableUrlException)
+    assert str(status) in str(e.value)
+
+
+async def test_connection_failure_is_still_blocked(service, mocker) -> None:
+    """⚠️ 접속 자체가 실패하면(없는 도메인 등) 확인 흐름이 아니라 에러다."""
+    client = _mock_response(mocker, status=200)
+    client.get.side_effect = httpx.ConnectError("no host")
+
+    with pytest.raises(ClientException) as e:
+        await service.get_title(_view("제목"), "https://nohost.example/x")
+
+    assert not isinstance(e.value, UnreadableUrlException)
 
 
 # ---------------------------------------------------------------------------

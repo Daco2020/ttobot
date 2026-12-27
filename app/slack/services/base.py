@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from app.constants import URL_REGEX
 from app.logging import logger
-from app.exception import BotException, ClientException
+from app.exception import BotException, ClientException, UnreadableUrlException
 from app.slack.repositories import SlackRepository
 from app import models
 from app import store
@@ -140,16 +140,6 @@ class SlackService:
         ]["selected_option"]["value"]
         return feedback_intensity
 
-    @staticmethod
-    def _is_bot_protected(response: httpx.Response) -> bool:
-        """봇 차단(Cloudflare 챌린지) 응답인지 판별합니다.
-
-        Cloudflare 는 챌린지를 낼 때만 `cf-mitigated` 헤더를 붙인다. 권한이 없어서 나는
-        일반 403 에는 이 헤더가 없으므로 둘을 안전하게 구분할 수 있다.
-        (실측: Medium 403 → cf-mitigated=challenge / 일반 403 → 헤더 없음)
-        """
-        return response.status_code == 403 and "cf-mitigated" in response.headers
-
     async def get_title(self, view, url: str) -> str:
 
         try:
@@ -164,19 +154,15 @@ class SlackService:
                 "value"
             ]
 
-            if response.status_code == 404:
-                raise ClientException(
-                    f"비공개 글이거나, url을 찾을 수 없어요. 상태 코드 : {response.status_code}"
+            # 해외 접속이나 봇을 막는 사이트가 많아, 사람이 열면 정상인 글도 서버에는 403·404 로
+            # 보인다. 여기서 막지 않고 제출자가 직접 확인하는 화면으로 넘긴다. (worklog 026)
+            if response.status_code in (403, 404):
+                logger.info(
+                    f"글 열기 실패: {response.status_code} {url} "
+                    f"server={response.headers.get('server')} "
+                    f"cf-mitigated={response.headers.get('cf-mitigated')}"
                 )
-
-            # Medium 처럼 봇 차단을 거는 사이트는 서버가 글을 읽을 수 없다. 사람이 브라우저로
-            # 열면 정상인 글이므로 url 은 통과시키고 제목만 직접 입력받는다.
-            if self._is_bot_protected(response):
-                if title_input:
-                    return title_input
-                raise ClientException(
-                    "이 사이트는 자동 확인을 차단하고 있어요. 모달 하단에 '글 제목'을 직접 입력해주세요."
-                )
+                raise UnreadableUrlException(response.status_code)
 
             if response.status_code >= 400:
                 raise ClientException(

@@ -450,3 +450,20 @@ async def test_handle_error_without_trigger_id_skips_modal(mocker) -> None:
     views_open_mock.assert_not_called()
     chat_post_mock.assert_awaited_once()
     assert chat_post_mock.await_args.kwargs["channel"] == settings.ADMIN_CHANNEL
+
+
+# ---------------------------------------------------------------------------
+# 핸들러 등록
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["submit_confirmed_view", "open_submitted_content"])
+def test_confirm_submission_handlers_are_registered(name) -> None:
+    """✅ 확인 화면의 제출·링크 버튼이 볼트 앱에 연결되고, 로그 설명도 있다."""
+    registered = {
+        listener.ack_function.__name__
+        for listener in event_handler.app._async_listeners
+    }
+
+    assert name in registered
+    assert name in event_handler.event_descriptions

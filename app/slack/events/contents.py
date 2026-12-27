@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import re
+from typing import Any
 
 import pandas as pd
 from app.logging import logger
@@ -8,7 +9,7 @@ from app.logging import logger
 from app.slack_notification import send_point_noti_message
 from app.slack.components import static_select
 from app.constants import MAX_PASS_COUNT, ContentCategoryEnum
-from app.exception import BotException, ClientException
+from app.exception import BotException, ClientException, UnreadableUrlException
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.models.views import View
 from slack_sdk.models.blocks import (
@@ -66,7 +67,9 @@ async def submit_command(
                 submit="글쓰기 참여 바로신청",
                 close="닫기",
                 blocks=[
-                    SectionBlock(text=f"현재는 <#{settings.WRITING_CHANNEL}>에서만 글을 제출할 수 있어요."),
+                    SectionBlock(
+                        text=f"현재는 <#{settings.WRITING_CHANNEL}>에서만 글을 제출할 수 있어요."
+                    ),
                     ContextBlock(
                         elements=[
                             MarkdownTextObject(
@@ -81,7 +84,9 @@ async def submit_command(
 
     # 어드민 유저는 제출하는 곳에 메세지가 전송됩니다.
     private_metadata = (
-        body["channel_id"] if user.user_id in settings.ADMIN_IDS else user.writing_channel_id
+        body["channel_id"]
+        if user.user_id in settings.ADMIN_IDS
+        else user.writing_channel_id
     )
 
     await client.views_open(
@@ -195,17 +200,194 @@ async def submit_view(
     ]
     channel_id = view["private_metadata"]
     username = body["user"]["username"]
-    is_submit = user.is_submit
 
     try:
         service.validate_url(view, content_url)
         title = await service.get_title(view, content_url)
+    except UnreadableUrlException as e:
+        # 서버가 못 여는 글은 제출자가 직접 확인한 뒤 submit_confirmed_view 로 이어서 제출한다.
+        await _push_confirm_view(ack, view, content_url, e.status_code)
+        return
     except (ValueError, ClientException) as e:
         await ack(response_action="errors", errors={"content_url": str(e)})
         raise e
 
     # 참고: ack 로 에러를 반환할 경우, 그전에 ack() 를 호출하지 않아야 한다.
     await ack()
+
+    await _complete_submission(
+        client=client,
+        user=user,
+        service=service,
+        point_service=point_service,
+        channel_id=channel_id,
+        username=username,
+        title=title,
+        content_url=content_url,
+        view=view,
+    )
+
+
+# 슬랙 private_metadata 의 최대 길이
+PRIVATE_METADATA_MAX_LENGTH = 3000
+
+
+async def _push_confirm_view(
+    ack: AsyncAck, view: ViewType, content_url: str, status_code: int
+) -> None:
+    """서버가 열지 못한 글을 제출자가 직접 확인하는 화면을 띄웁니다."""
+    values = view["state"]["values"]
+    title = values["manual_title_input"]["title_input"]["value"]
+
+    # 확인 화면의 제출 이벤트에는 첫 화면의 입력이 들어있지 않으므로 함께 넘긴다.
+    private_metadata = dict_to_json_str(
+        {
+            "channel_id": view["private_metadata"],
+            "content_url": content_url,
+            "values": {
+                **{
+                    block_id: {
+                        action_id: {
+                            "selected_option": {
+                                "value": values[block_id][action_id]["selected_option"][
+                                    "value"
+                                ]
+                            }
+                        }
+                    }
+                    for block_id, action_id in (
+                        ("category", "category_select"),
+                        ("curation", "curation_select"),
+                        ("feedback_intensity", "feedback_intensity_select"),
+                    )
+                },
+                **{
+                    block_id: {
+                        action_id: {"value": values[block_id][action_id]["value"]}
+                    }
+                    for block_id, action_id in (
+                        ("tag", "tags_input"),
+                        ("description", "text_input"),
+                    )
+                },
+            },
+        }
+    )
+    if len(private_metadata) > PRIVATE_METADATA_MAX_LENGTH:
+        message = "내용이 너무 길어요. 조금 줄여서 다시 제출해주세요."
+        await ack(response_action="errors", errors={"description": message})
+        raise ValueError(message)
+
+    if status_code == 404:
+        reason = "그런데 이 링크에서 글을 찾지 못했어요 😢"
+    else:
+        reason = "그런데 이 글은 저의 접속을 차단하고 있어요 😢"
+
+    await ack(
+        response_action="push",
+        view=View(
+            type="modal",
+            private_metadata=private_metadata,
+            callback_id="submit_confirmed_view",
+            title="글이 잘 열리나요?",
+            submit="최종 제출",
+            close="이전",
+            blocks=[
+                SectionBlock(
+                    text=f"또봇은 글이 정상인지 확인하기 위해 링크를 열어보고 있어요.\n{reason}"
+                ),
+                SectionBlock(
+                    text="저 대신 제출자분께서 이 글이 공개 상태인지, 권한 설정이 되어 있지는 않은지 "
+                    "다시 한번 확인해주세요.\n"
+                    "글이 잘 열린다면 글 제목을 적고 [최종 제출] 버튼을 눌러주세요 😊"
+                ),
+                ActionsBlock(
+                    elements=[
+                        ButtonElement(
+                            text="내 글 열어보기",
+                            action_id="open_submitted_content",
+                            url=content_url,
+                        )
+                    ]
+                ),
+                InputBlock(
+                    block_id="manual_title_input",
+                    label="글 제목",
+                    optional=False,
+                    element=PlainTextInputElement(
+                        action_id="title_input",
+                        initial_value=title or None,
+                        multiline=False,
+                    ),
+                ),
+            ],
+        ),
+    )
+
+
+async def open_submitted_content(ack: AsyncAck) -> None:
+    """제출한 글 열어보기. 링크는 슬랙이 열어 주므로 ack 만 합니다."""
+    await ack()
+
+
+async def submit_confirmed_view(
+    ack: AsyncAck,
+    body: ViewBodyType,
+    client: AsyncWebClient,
+    view: ViewType,
+    say: AsyncSay,
+    user: models.User,
+    service: SlackService,
+    point_service: PointService,
+) -> None:
+    """제출자가 글을 직접 확인한 뒤 글 제출 완료"""
+    metadata = json_str_to_dict(view["private_metadata"])
+    content_url = metadata["content_url"]
+    title_values = view["state"]["values"]["manual_title_input"]
+    title = (title_values["title_input"]["value"] or "").strip()
+    submission_view: Any = {
+        "state": {"values": {**metadata["values"], "manual_title_input": title_values}}
+    }
+
+    try:
+        if not title:
+            raise ValueError("글 제목을 적어주세요.")
+        # 확인하는 사이에 같은 글이 제출됐을 수 있으므로 다시 검사한다.
+        service.validate_url(submission_view, content_url)
+    except ValueError as e:
+        await ack(response_action="errors", errors={"manual_title_input": str(e)})
+        raise e
+
+    # 첫 화면까지 함께 닫는다.
+    await ack(response_action="clear")
+
+    await _complete_submission(
+        client=client,
+        user=user,
+        service=service,
+        point_service=point_service,
+        channel_id=metadata["channel_id"],
+        username=body["user"]["username"],
+        title=title,
+        content_url=content_url,
+        view=submission_view,
+    )
+
+
+async def _complete_submission(
+    *,
+    client: AsyncWebClient,
+    user: models.User,
+    service: SlackService,
+    point_service: PointService,
+    channel_id: str,
+    username: str,
+    title: str,
+    content_url: str,
+    view: ViewType,
+) -> None:
+    """글을 저장하고 채널에 알린 뒤 포인트를 지급합니다."""
+    is_submit = user.is_submit
 
     try:
         content = await service.create_submit_content(
@@ -272,7 +454,9 @@ async def submit_view(
                 text="새로운 글쓰기 활동이 시작했다는 걸 아시나요?\n또봇 [홈] 탭에서 [글쓰기 참여 신청하기]를 통해 함께할 수 있어요! 📝",
             )
     except Exception as e:
-        logger.error(f"글쓰기 활동 안내 메시지 전송 에러 👉 error: {str(e)} {user.name}({user.channel_name})")
+        logger.error(
+            f"글쓰기 활동 안내 메시지 전송 에러 👉 error: {str(e)} {user.name}({user.channel_name})"
+        )
         pass
 
     # 포인트 지급 1. 글 제출 시 포인트 지급
@@ -605,7 +789,9 @@ async def pass_command(
 
     # 어드민 유저는 제출하는 곳에 메세지가 전송됩니다.
     private_metadata = (
-        body["channel_id"] if user.user_id in settings.ADMIN_IDS else user.writing_channel_id
+        body["channel_id"]
+        if user.user_id in settings.ADMIN_IDS
+        else user.writing_channel_id
     )
 
     if user.is_submit:

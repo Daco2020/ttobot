@@ -20,6 +20,8 @@ import pytest
 from app.config import settings
 from app.exception import BotException, ClientException
 from app.slack.events import contents as contents_events
+from app.slack.services.base import SlackService
+from app.utils import json_str_to_dict
 from test import factories
 from test.slack.conftest import make_action_body, make_command_body, make_view_body
 
@@ -234,6 +236,320 @@ async def test_submit_view_success_grants_points_and_posts(
     point_service.grant_if_post_submitted_to_core_channel_ranking.assert_called_once()
     # curation_flag = N 이므로 grant_if_curation_requested 는 호출되지 않아야 한다
     point_service.grant_if_curation_requested.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 403·404 → 제출자 확인 화면 → 최종 제출 (submit_view, submit_confirmed_view)
+# ---------------------------------------------------------------------------
+
+
+VELOG_URL = "https://velog.io/@x/2026-summary"
+
+
+def _submission_mocks(mocker, *, status: int):
+    """실제 SlackService 를 쓰고 외부(HTTP·저장소·포인트)만 mock 한다."""
+    response = MagicMock(status_code=status, headers={}, content=b"")
+    http_client = AsyncMock()
+    http_client.get = AsyncMock(return_value=response)
+    async_client = mocker.patch("app.slack.services.base.httpx.AsyncClient")
+    async_client.return_value.__aenter__.return_value = http_client
+    mocker.patch("app.slack.events.contents.send_point_noti_message", new=AsyncMock())
+
+    repo = MagicMock()
+    repo.get_content_by.return_value = None
+    point_service = MagicMock()
+    point_service.grant_if_post_submitted.return_value = ("포인트", True)
+    return repo, point_service, http_client
+
+
+async def _open_confirm_view(
+    ack, say, client, user, service, point_service, **state
+) -> dict:
+    """1단계 제출을 실행하고, 슬랙으로 나가는 확인 화면을 dict 로 돌려준다."""
+    body = make_view_body(
+        user_id=user.user_id,
+        private_metadata=settings.WRITING_CHANNEL,
+        state_values=_submit_view_state(**state),
+    )
+    await contents_events.submit_view(
+        ack=ack,
+        body=body,
+        client=client,
+        view=body["view"],
+        say=say,
+        user=user,
+        service=service,
+        point_service=point_service,
+    )
+    ack.assert_awaited_once()
+    kwargs = ack.await_args.kwargs
+    assert kwargs["response_action"] == "push"
+    # to_dict 는 slack_sdk 의 길이·필수값 검증까지 실행한다
+    return kwargs["view"].to_dict()
+
+
+async def _submit_confirm_view(
+    ack, say, client, user, service, point_service, *, metadata: str, title: str | None
+) -> None:
+    body = make_view_body(
+        user_id=user.user_id,
+        callback_id="submit_confirmed_view",
+        private_metadata=metadata,
+        state_values={"manual_title_input": {"title_input": {"value": title}}},
+    )
+    await contents_events.submit_confirmed_view(
+        ack=ack,
+        body=body,
+        client=client,
+        view=body["view"],
+        say=say,
+        user=user,
+        service=service,
+        point_service=point_service,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, reason", [(403, "차단"), (404, "찾지 못했")])
+async def test_submit_view_unreadable_pushes_confirm_view(
+    ack, say, fake_slack_client, factory, mocker, status, reason
+) -> None:
+    """✅ 403·404 → 에러 대신 확인 화면. 아직 제출하지 않는다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, _ = _submission_mocks(mocker, status=status)
+
+    view = await _open_confirm_view(
+        ack,
+        say,
+        fake_slack_client,
+        user,
+        SlackService(repo, user),
+        point_service,
+        url=VELOG_URL,
+    )
+
+    assert view["callback_id"] == "submit_confirmed_view"
+    text = str(view["blocks"])
+    assert reason in text
+    assert "최종 제출" in text
+    # 글을 직접 열어보는 버튼이 제출한 링크를 가리킨다
+    buttons = [
+        e for b in view["blocks"] if b["type"] == "actions" for e in b["elements"]
+    ]
+    assert buttons[0]["url"] == VELOG_URL
+    # 제목은 필수
+    title_block = next(b for b in view["blocks"] if b["type"] == "input")
+    assert title_block["optional"] is False
+    assert "initial_value" not in title_block["element"]
+
+    fake_slack_client.chat_postMessage.assert_not_awaited()
+    repo.update.assert_not_called()
+    point_service.grant_if_post_submitted.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_submit_view_unreadable_prefills_title(
+    ack, say, fake_slack_client, factory, mocker
+) -> None:
+    """✅ 첫 화면에서 적은 제목은 확인 화면에 채워 둔다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, _ = _submission_mocks(mocker, status=403)
+
+    view = await _open_confirm_view(
+        ack,
+        say,
+        fake_slack_client,
+        user,
+        SlackService(repo, user),
+        point_service,
+        url=VELOG_URL,
+        title="미리 쓴 제목",
+    )
+
+    title_block = next(b for b in view["blocks"] if b["type"] == "input")
+    assert title_block["element"]["initial_value"] == "미리 쓴 제목"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_submission_round_trip_keeps_inputs(
+    ack, say, fake_slack_client, factory, mocker
+) -> None:
+    """✅ 결합: 확인 화면을 거쳐도 첫 화면의 입력이 그대로 저장되고, 글은 다시 열지 않는다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, http_client = _submission_mocks(mocker, status=403)
+    service = SlackService(repo, user)
+    fake_slack_client.chat_postMessage.return_value = {"ts": "msg_ts_1"}
+
+    view = await _open_confirm_view(
+        ack,
+        say,
+        fake_slack_client,
+        user,
+        service,
+        point_service,
+        url=VELOG_URL,
+        category="일상 & 생각 & 회고",
+        curation="Y",
+        feedback_intensity="FIRE",
+        tag="2026, 회고",
+        description='첫 줄\n"둘째" 줄',
+    )
+    final_ack = AsyncMock()
+    await _submit_confirm_view(
+        final_ack,
+        say,
+        fake_slack_client,
+        user,
+        service,
+        point_service,
+        metadata=view["private_metadata"],
+        title="  2026년 회고  ",
+    )
+
+    # 쌓인 모달을 모두 닫는다
+    final_ack.assert_awaited_once_with(response_action="clear")
+    assert http_client.get.await_count == 1
+    content = user.contents[-1]
+    assert content.title == "2026년 회고"
+    assert content.content_url == VELOG_URL
+    assert content.category == "일상 & 생각 & 회고"
+    assert content.curation_flag == "Y"
+    assert content.feedback_intensity == "FIRE"
+    assert content.tags == "2026,회고"
+    assert content.description == '첫 줄\n"둘째" 줄'
+    assert content.ts == "msg_ts_1"
+    repo.update.assert_called_once_with(user)
+    kwargs = fake_slack_client.chat_postMessage.await_args_list[0].kwargs
+    assert kwargs["channel"] == settings.WRITING_CHANNEL
+    point_service.grant_if_post_submitted.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", [None, "   "])
+async def test_confirmed_submission_blank_title_is_rejected(
+    ack, say, fake_slack_client, factory, mocker, title
+) -> None:
+    """⚠️ 제목이 비었거나 공백뿐이면 제출하지 않고 제목 칸에 안내한다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, _ = _submission_mocks(mocker, status=403)
+    service = SlackService(repo, user)
+    view = await _open_confirm_view(
+        ack, say, fake_slack_client, user, service, point_service, url=VELOG_URL
+    )
+
+    final_ack = AsyncMock()
+    with pytest.raises(ValueError):
+        await _submit_confirm_view(
+            final_ack,
+            say,
+            fake_slack_client,
+            user,
+            service,
+            point_service,
+            metadata=view["private_metadata"],
+            title=title,
+        )
+
+    kwargs = final_ack.await_args.kwargs
+    assert kwargs["response_action"] == "errors"
+    assert "manual_title_input" in kwargs["errors"]
+    fake_slack_client.chat_postMessage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_submission_rechecks_duplicate(
+    ack, say, fake_slack_client, factory, mocker
+) -> None:
+    """🌀 확인하는 사이 같은 글이 제출됐으면 두 번 저장하지 않는다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, _ = _submission_mocks(mocker, status=403)
+    service = SlackService(repo, user)
+    view = await _open_confirm_view(
+        ack, say, fake_slack_client, user, service, point_service, url=VELOG_URL
+    )
+    repo.get_content_by.return_value = factories.make_content(content_url=VELOG_URL)
+
+    final_ack = AsyncMock()
+    with pytest.raises(ValueError):
+        await _submit_confirm_view(
+            final_ack,
+            say,
+            fake_slack_client,
+            user,
+            service,
+            point_service,
+            metadata=view["private_metadata"],
+            title="제목",
+        )
+
+    # 에러는 확인 화면에 있는 블록에 붙어야 슬랙이 보여준다
+    assert list(final_ack.await_args.kwargs["errors"]) == ["manual_title_input"]
+    repo.update.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_submit_view_unreadable_too_long_input_asks_to_shorten(
+    ack, say, fake_slack_client, factory, mocker
+) -> None:
+    """🌀 슬랙이 넘길 수 있는 3,000자를 넘으면 자르지 않고 줄여 달라고 안내한다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, _ = _submission_mocks(mocker, status=403)
+    body = make_view_body(
+        user_id="U_X",
+        private_metadata=settings.WRITING_CHANNEL,
+        state_values=_submit_view_state(url=VELOG_URL, description="가" * 3000),
+    )
+
+    with pytest.raises(ValueError):
+        await contents_events.submit_view(
+            ack=ack,
+            body=body,
+            client=fake_slack_client,
+            view=body["view"],
+            say=say,
+            user=user,
+            service=SlackService(repo, user),
+            point_service=point_service,
+        )
+
+    kwargs = ack.await_args.kwargs
+    assert kwargs["response_action"] == "errors"
+    assert "description" in kwargs["errors"]
+
+
+@pytest.mark.asyncio
+async def test_confirm_view_fits_longest_real_inputs(
+    ack, say, fake_slack_client, factory, mocker
+) -> None:
+    """🌀 실제 최장 입력(링크 708 · 하고 싶은 말 766 · 태그 104자)을 합쳐도 화면이 뜬다."""
+    user = factory.make_user(user_id="U_X", contents=[])
+    repo, point_service, _ = _submission_mocks(mocker, status=404)
+
+    view = await _open_confirm_view(
+        ack,
+        say,
+        fake_slack_client,
+        user,
+        SlackService(repo, user),
+        point_service,
+        url="https://velog.io/" + "a" * 691,
+        description="가" * 766,
+        tag="나" * 104,
+    )
+
+    assert len(view["private_metadata"]) <= 3000
+    assert (
+        json_str_to_dict(view["private_metadata"])["channel_id"]
+        == settings.WRITING_CHANNEL
+    )
+
+
+@pytest.mark.asyncio
+async def test_open_submitted_content_only_acks(ack) -> None:
+    """✅ 링크 버튼은 슬랙이 브라우저로 열어 주므로 ack 만 한다."""
+    await contents_events.open_submitted_content(ack=ack)
+
+    ack.assert_awaited_once_with()
 
 
 # ---------------------------------------------------------------------------

@@ -340,6 +340,8 @@ app.command("/종이비행기")(community_events.paper_plane_command)
 # contents
 app.command("/제출")(contents_events.submit_command)
 app.view("submit_view")(contents_events.submit_view)
+app.view("submit_confirmed_view")(contents_events.submit_confirmed_view)
+app.action("open_submitted_content")(contents_events.open_submitted_content)
 app.action("intro_modal")(contents_events.open_intro_modal)
 # app.action("forward_message")(contents_events.forward_message)
 app.view("edit_intro_view")(contents_events.edit_intro_view)
@@ -404,6 +406,8 @@ app.view("writing_participation_view")(submit_writing_participation_view)
 event_descriptions = {
     "/제출": "글 제출 시작",
     "submit_view": "글 제출 완료",
+    "submit_confirmed_view": "글 직접 확인 후 제출 완료",
+    "open_submitted_content": "제출할 글 열어보기",
     "intro_modal": "다른 유저의 자기소개 확인",
     # "forward_message": "다른 채널로 메시지 전송",
     "edit_intro_view": "자기소개 수정 시작",
